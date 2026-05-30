@@ -580,7 +580,7 @@ try:
                             ghi_log_tinh_tien(msg)
                             
                             if not trang_thai_do_cau_truoc_do:
-                                # Đánh thật thua -> Tăng bước
+                                # Đánh thật thua -> reset về 5k, không tăng stake
                                 buoc_thua = 0
                                 print("📉 Thua xác nhận, reset stake về 5k.")
                                 
