@@ -1,5 +1,6 @@
 @echo off
 title HE THONG AUTO ALL-IN-ONE
+cd /d "%~dp0"
 echo ====================================================
 echo      DANG KHOI DONG BOT TU DONG (1 FILE .PY)
 echo ====================================================

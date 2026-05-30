@@ -1,20 +1,42 @@
-import time
 import random
-import keyboard
-import pyautogui
-import numpy as np
-import easyocr
-from datetime import datetime
-import traceback
 import sys
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+try:
+    import keyboard
+    import pyautogui
+    import numpy as np
+    import easyocr
+except ModuleNotFoundError as exc:
+    print("Khong the khoi dong bot vi thieu thu vien Python.")
+    print(f"Thu vien bi thieu: {exc.name}")
+    print("Cai dat cac phu thuoc truoc khi chay: pip install -r requirements.txt")
+    sys.exit(1)
+
+
+BASE_DIR = Path(__file__).resolve().parent
 
 try:
     # ==========================================
     # 1. KHỞI TẠO AI & CẤU HÌNH TỌA ĐỘ
     # ==========================================
     print("🖥️ BẢNG ĐIỀU KHIỂN TỔNG - Phiên Bản Nâng Cấp Quản Lý Vốn")
-    print("⏳ Đang tải mô hình AI đọc chữ (EasyOCR) vào GPU... (Vui lòng chờ)")
-    reader = easyocr.Reader(["vi", "en"], gpu=True)
+    try:
+        import torch
+
+        use_gpu = bool(torch.cuda.is_available())
+    except Exception:
+        use_gpu = False
+
+    print(
+        "⏳ Đang tải mô hình AI đọc chữ (EasyOCR) "
+        + ("vào GPU" if use_gpu else "trên CPU")
+        + "... (Vui lòng chờ)"
+    )
+    reader = easyocr.Reader(["vi", "en"], gpu=use_gpu)
     print("✅ Khởi tạo AI thành công!")
 
     VI_TRI_TAI = (1125, 400)
@@ -26,8 +48,8 @@ try:
     VUNG_QUET_CHU = (1172, 900, 40, 27) 
     VUNG_TRANG_THAI = (912, 292, 99, 28) 
 
-    FILE_PATH = "ket_qua.txt"
-    FILE_LOG_TIEN = "lich_su_tinh_tien.txt"
+    FILE_PATH = BASE_DIR / "ket_qua.txt"
+    FILE_LOG_TIEN = BASE_DIR / "lich_su_tinh_tien.txt"
 
     # ==========================================
     # 2. BIẾN QUẢN LÝ DÒNG TIỀN VÀ TRẠNG THÁI

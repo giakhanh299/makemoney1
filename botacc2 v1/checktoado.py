@@ -1,5 +1,12 @@
-import pyautogui
+import sys
 import time
+
+try:
+    import pyautogui
+except ModuleNotFoundError:
+    print("Khong the chay checktoado.py vi thieu thu vien pyautogui.")
+    print("Cai dat cac phu thuoc truoc khi chay: pip install -r requirements.txt")
+    sys.exit(1)
 
 print("Mở game lên vị trí cũ nhé, 3 giây nữa bot sẽ chụp ảnh...")
 time.sleep(5)

@@ -1,0 +1,6 @@
+easyocr
+keyboard
+numpy
+pyautogui
+torch
+torchvision
