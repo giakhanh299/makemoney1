@@ -80,13 +80,13 @@ try:
     TARGET_PROFIT_VND = env_int("TARGET_PROFIT_VND", 200000)
     STOP_LOSS_VND = env_int("STOP_LOSS_VND", -100000)
     STOP_AFTER_TARGET = env_bool("STOP_AFTER_TARGET", True)
-    DEFAULT_BET_AMOUNT = env_int("DEFAULT_BET_AMOUNT", 10000)
+    DEFAULT_BET_AMOUNT = env_int("DEFAULT_BET_AMOUNT", 5000)
     if DEFAULT_BET_AMOUNT not in (5000, 10000, 15000):
         print(
             f"Canh bao: DEFAULT_BET_AMOUNT={DEFAULT_BET_AMOUNT} khong hop le, "
-            "dung 10000."
+            "dung 5000."
         )
-        DEFAULT_BET_AMOUNT = 10000
+        DEFAULT_BET_AMOUNT = 5000
 
     TOA_DO_PHINH_5K_CUSTOM = None
     TOA_DO_PHINH_15K_CUSTOM = None
@@ -439,7 +439,19 @@ try:
         c1 = lich_su[-1] # Mới nhất
         c2 = lich_su[-2]
         c3 = lich_su[-3]
-        
+
+        def tail_is(*pattern):
+            return len(lich_su) >= len(pattern) and tuple(lich_su[-len(pattern):]) == pattern
+
+        if tail_is("T", "T", "X", "X"):
+            return "T", "CẦU KHÓA 2-2 (TTXXTT)"
+        if tail_is("X", "X", "T", "T"):
+            return "X", "CẦU KHÓA 2-2 (XXTTXX)"
+        if tail_is("T", "T", "T", "X"):
+            return "X", "BÁM BỆT RỚT 1 NHỊP (TTTX)"
+        if tail_is("X", "X", "X", "T"):
+            return "T", "BÁM BỆT RỚT 1 NHỊP (XXXT)"
+
         if len(lich_su) >= 5:
             c4 = lich_su[-4]
             c5 = lich_su[-5]
@@ -556,7 +568,9 @@ try:
                             dang_nghi_1_nhip = False # Đang nghỉ dò gãy mà thắng thì tắt nghỉ
                             
                             if not trang_thai_do_cau_truoc_do:
-                                buoc_thua = 0 # Đánh thật thắng -> Về 5k
+                                buoc_thua += 1
+                                if buoc_thua > 2:
+                                    buoc_thua = 0
                         else:
                             # --- THUA ---
                             TAI_KHOAN_HIEN_TAI -= tien_cuoc_van_truoc
@@ -567,10 +581,8 @@ try:
                             
                             if not trang_thai_do_cau_truoc_do:
                                 # Đánh thật thua -> Tăng bước
-                                buoc_thua += 1
-                                if buoc_thua > 2: # Max 15k
-                                    buoc_thua = 0
-                                    print("📉 Vượt mốc 15k, quay về 5k cắt dây đen.")
+                                buoc_thua = 0
+                                print("📉 Thua xác nhận, reset stake về 5k.")
                                 
                                 # Gãy bệt -> Kích hoạt nghỉ 1 nhịp
                                 if "BÁM CẦU BỆT" in loai_cau_hien_truoc_do and not dang_nghi_1_nhip:
