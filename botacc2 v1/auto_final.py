@@ -1,9 +1,15 @@
 import random
+import os
+import json
 import sys
 import time
 import traceback
+import threading
 from datetime import datetime
 from pathlib import Path
+from urllib import error as urllib_error
+from urllib import parse as urllib_parse
+from urllib import request as urllib_request
 
 try:
     import keyboard
@@ -18,6 +24,24 @@ except ModuleNotFoundError as exc:
 
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def env_int(name, default):
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        print(f"Canh bao: {name} khong hop le ({value!r}), dung gia tri mac dinh {default}.")
+        return default
+
+
+def env_bool(name, default):
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 try:
     # ==========================================
@@ -51,6 +75,290 @@ try:
     FILE_PATH = BASE_DIR / "ket_qua.txt"
     FILE_LOG_TIEN = BASE_DIR / "lich_su_tinh_tien.txt"
 
+    TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    TARGET_PROFIT_VND = env_int("TARGET_PROFIT_VND", 200000)
+    STOP_LOSS_VND = env_int("STOP_LOSS_VND", -100000)
+    STOP_AFTER_TARGET = env_bool("STOP_AFTER_TARGET", True)
+    DEFAULT_BET_AMOUNT = env_int("DEFAULT_BET_AMOUNT", 10000)
+    if DEFAULT_BET_AMOUNT not in (5000, 10000, 15000):
+        print(
+            f"Canh bao: DEFAULT_BET_AMOUNT={DEFAULT_BET_AMOUNT} khong hop le, "
+            "dung 10000."
+        )
+        DEFAULT_BET_AMOUNT = 10000
+
+    TOA_DO_PHINH_5K_CUSTOM = None
+    TOA_DO_PHINH_15K_CUSTOM = None
+
+    BET_AMOUNT_TO_INDEX = {5000: 0, 10000: 1, 15000: 2}
+    CURRENT_BET_AMOUNT = DEFAULT_BET_AMOUNT
+    CURRENT_BET_INDEX = BET_AMOUNT_TO_INDEX[CURRENT_BET_AMOUNT]
+
+    BOT_PAUSED = False
+    BOT_STOP_REQUESTED = False
+    BOT_PAUSE_REASON = ""
+    AUTO_PAUSED_AFTER_TARGET = False
+    TARGET_ALERT_SENT = False
+    STOP_LOSS_ALERT_SENT = False
+    OCR_ERROR_STREAK = 0
+    OCR_ERROR_ALERT_SENT = False
+    OCR_ERROR_ALERT_THRESHOLD = 3
+    TELEGRAM_LAST_UPDATE_ID = 0
+    TELEGRAM_POLL_STOP = threading.Event()
+
+    def telegram_enabled():
+        return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
+
+    def telegram_api_url(method):
+        return f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+
+    def send_telegram_message(text):
+        if not telegram_enabled():
+            return False
+        try:
+            payload = urllib_parse.urlencode(
+                {"chat_id": TELEGRAM_CHAT_ID, "text": text}
+            ).encode("utf-8")
+            request = urllib_request.Request(
+                telegram_api_url("sendMessage"),
+                data=payload,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urllib_request.urlopen(request, timeout=15) as response:
+                response.read()
+            return True
+        except Exception as exc:
+            print(f"Canh bao Telegram: khong gui duoc tin nhan ({exc}).")
+            return False
+
+    def telegram_get_updates(offset):
+        if not telegram_enabled():
+            return []
+        params = {
+            "timeout": 20,
+            "allowed_updates": json.dumps(["message"]),
+        }
+        if offset:
+            params["offset"] = offset
+        url = telegram_api_url("getUpdates") + "?" + urllib_parse.urlencode(params)
+        with urllib_request.urlopen(url, timeout=25) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if not payload.get("ok"):
+            return []
+        return payload.get("result", [])
+
+    def telegram_delete_webhook():
+        if not telegram_enabled():
+            return
+        url = telegram_api_url("deleteWebhook") + "?drop_pending_updates=true"
+        try:
+            with urllib_request.urlopen(url, timeout=15) as response:
+                response.read()
+        except Exception as exc:
+            print(f"Canh bao Telegram: khong xoa duoc webhook ({exc}).")
+
+    def current_profit_vnd():
+        return TAI_KHOAN_HIEN_TAI - VON_BAN_DAU
+
+    def current_bet_amount():
+        return mang_tien_cuoc[buoc_thua]
+
+    def recommendation_text():
+        profit = current_profit_vnd()
+        if profit <= STOP_LOSS_VND:
+            return "stop"
+        if profit >= TARGET_PROFIT_VND and STOP_AFTER_TARGET:
+            return "stop"
+        return "continue"
+
+    def status_text():
+        running_status = "stopped" if BOT_STOP_REQUESTED else ("paused" if BOT_PAUSED else "running")
+        recommendation = recommendation_text()
+        return (
+            f"Profit: {current_profit_vnd():,} VND\n"
+            f"Current bet: {current_bet_amount():,} VND\n"
+            f"Target profit: {TARGET_PROFIT_VND:,} VND\n"
+            f"Stop-loss: {STOP_LOSS_VND:,} VND\n"
+            f"Status: {running_status}\n"
+            f"Recommendation: {recommendation}"
+        )
+
+    def set_bet_amount(amount):
+        global CURRENT_BET_AMOUNT, CURRENT_BET_INDEX, buoc_thua
+        if amount not in BET_AMOUNT_TO_INDEX:
+            return False
+        CURRENT_BET_AMOUNT = amount
+        CURRENT_BET_INDEX = BET_AMOUNT_TO_INDEX[amount]
+        buoc_thua = CURRENT_BET_INDEX
+        return True
+
+    def bet_coord_warning(amount):
+        if amount == 5000 and TOA_DO_PHINH_5K_CUSTOM is None:
+            return "Canh bao: chua cau hinh toa do phin 5k. Dang tam dung toa do 10k hien co."
+        if amount == 15000 and TOA_DO_PHINH_15K_CUSTOM is None:
+            return "Canh bao: chua cau hinh toa do phin 15k. Dang tam dung toa do 10k hien co."
+        return None
+
+    def select_bet_coord(amount):
+        if amount == 5000:
+            return TOA_DO_PHINH_5K_CUSTOM or TOA_DO_PHINH_5K
+        if amount == 10000:
+            return TOA_DO_PHINH_5K
+        if amount == 15000:
+            return TOA_DO_PHINH_15K_CUSTOM or TOA_DO_PHINH_5K
+        return TOA_DO_PHINH_5K
+
+    def alert_target_or_stop_loss():
+        global TARGET_ALERT_SENT, STOP_LOSS_ALERT_SENT, BOT_PAUSED, BOT_PAUSE_REASON, AUTO_PAUSED_AFTER_TARGET
+        profit = current_profit_vnd()
+        if profit >= TARGET_PROFIT_VND and not TARGET_ALERT_SENT:
+            TARGET_ALERT_SENT = True
+            if STOP_AFTER_TARGET:
+                BOT_PAUSED = True
+                BOT_PAUSE_REASON = "target"
+                AUTO_PAUSED_AFTER_TARGET = True
+                message = (
+                    f"Target reached. Recommended action: STOP.\n"
+                    f"Profit: {profit:,} VND\n"
+                    f"Target: {TARGET_PROFIT_VND:,} VND"
+                )
+            else:
+                message = (
+                    f"Target reached. Recommended action: CONTINUE with caution.\n"
+                    f"Profit: {profit:,} VND\n"
+                    f"Target: {TARGET_PROFIT_VND:,} VND"
+                )
+            send_telegram_message(message)
+            print(message)
+        if profit <= STOP_LOSS_VND and not STOP_LOSS_ALERT_SENT:
+            STOP_LOSS_ALERT_SENT = True
+            BOT_PAUSED = True
+            BOT_PAUSE_REASON = "stop-loss"
+            message = (
+                f"Stop-loss reached. Recommended action: STOP.\n"
+                f"Profit: {profit:,} VND\n"
+                f"Stop-loss: {STOP_LOSS_VND:,} VND"
+            )
+            send_telegram_message(message)
+            print(message)
+
+    def notify_pause_state(action_text):
+        send_telegram_message(action_text)
+        print(action_text)
+
+    def record_ocr_success():
+        global OCR_ERROR_STREAK, OCR_ERROR_ALERT_SENT
+        OCR_ERROR_STREAK = 0
+        OCR_ERROR_ALERT_SENT = False
+
+    def record_ocr_error(reason):
+        global OCR_ERROR_STREAK, OCR_ERROR_ALERT_SENT
+        OCR_ERROR_STREAK += 1
+        if OCR_ERROR_STREAK >= OCR_ERROR_ALERT_THRESHOLD and not OCR_ERROR_ALERT_SENT:
+            OCR_ERROR_ALERT_SENT = True
+            send_telegram_message(
+                f"OCR/read error repeated {OCR_ERROR_STREAK} times. Last issue: {reason}"
+            )
+
+    def read_ocr_text(region, retry_once=False):
+        try:
+            screenshot = pyautogui.screenshot(region=region)
+            text = "".join(reader.readtext(np.array(screenshot), detail=0)).lower().strip()
+            if text:
+                record_ocr_success()
+            return text
+        except Exception as exc:
+            record_ocr_error(str(exc))
+            if retry_once:
+                return ""
+            return ""
+
+    def handle_telegram_command(text):
+        global BOT_PAUSED, BOT_STOP_REQUESTED, BOT_PAUSE_REASON, AUTO_PAUSED_AFTER_TARGET
+        command_parts = text.strip().split(maxsplit=1)
+        command = command_parts[0].split("@", 1)[0].lower()
+        argument = command_parts[1].strip() if len(command_parts) > 1 else ""
+
+        if command == "/status":
+            send_telegram_message(status_text())
+            return
+
+        if command == "/mode":
+            send_telegram_message(f"Current recommendation: {recommendation_text()}")
+            return
+
+        if command == "/bet":
+            try:
+                amount = int(argument)
+            except ValueError:
+                send_telegram_message("Usage: /bet 5000 | /bet 10000 | /bet 15000")
+                return
+            if amount not in BET_AMOUNT_TO_INDEX:
+                send_telegram_message("Invalid bet amount. Use 5000, 10000, or 15000.")
+                return
+            set_bet_amount(amount)
+            warning = bet_coord_warning(amount)
+            msg = f"Bet amount changed to {amount:,} VND."
+            if warning:
+                msg += f"\n{warning}"
+            send_telegram_message(msg)
+            print(msg)
+            return
+
+        if command == "/pause":
+            BOT_PAUSED = True
+            BOT_PAUSE_REASON = "manual"
+            AUTO_PAUSED_AFTER_TARGET = False
+            notify_pause_state("Bot paused.")
+            return
+
+        if command == "/resume":
+            BOT_PAUSED = False
+            BOT_PAUSE_REASON = ""
+            AUTO_PAUSED_AFTER_TARGET = False
+            notify_pause_state("Bot resumed.")
+            return
+
+        if command == "/stop":
+            BOT_STOP_REQUESTED = True
+            BOT_PAUSED = True
+            BOT_PAUSE_REASON = "stopped"
+            AUTO_PAUSED_AFTER_TARGET = False
+            notify_pause_state("Bot stopped safely.")
+            TELEGRAM_POLL_STOP.set()
+            return
+
+        send_telegram_message("Unknown command. Use /status, /bet, /pause, /resume, /stop, or /mode.")
+
+    def telegram_poll_loop():
+        global TELEGRAM_LAST_UPDATE_ID
+        if not telegram_enabled():
+            return
+        telegram_delete_webhook()
+        while not TELEGRAM_POLL_STOP.is_set() and not BOT_STOP_REQUESTED:
+            try:
+                updates = telegram_get_updates(TELEGRAM_LAST_UPDATE_ID + 1)
+                for update in updates:
+                    update_id = update.get("update_id", 0)
+                    TELEGRAM_LAST_UPDATE_ID = max(TELEGRAM_LAST_UPDATE_ID, update_id)
+                    message = update.get("message", {})
+                    chat = message.get("chat", {})
+                    chat_id = str(chat.get("id", ""))
+                    if chat_id != TELEGRAM_CHAT_ID:
+                        continue
+                    text = message.get("text", "")
+                    if text.startswith("/"):
+                        handle_telegram_command(text)
+                time.sleep(0.5)
+            except urllib_error.URLError as exc:
+                print(f"Canh bao Telegram polling: {exc}")
+                time.sleep(2)
+            except Exception as exc:
+                print(f"Canh bao Telegram polling loi: {exc}")
+                time.sleep(2)
+
     # ==========================================
     # 2. BIẾN QUẢN LÝ DÒNG TIỀN VÀ TRẠNG THÁI
     # ==========================================
@@ -58,7 +366,7 @@ try:
     TAI_KHOAN_HIEN_TAI = 500000 
     
     mang_tien_cuoc = [5000, 10000, 15000]
-    buoc_thua = 0               # Thay thế bac_gap_thep (0=5k, 1=10k, 2=15k)
+    buoc_thua = BET_AMOUNT_TO_INDEX[DEFAULT_BET_AMOUNT]               # Thay thế bac_gap_thep (0=5k, 1=10k, 2=15k)
     
     lich_su_game = []           # Chứa T/X
     lich_su_thang_thua = []     # Chứa 1 (Thắng) / 0 (Thua) để tính Win-rate 6 ván
@@ -87,6 +395,13 @@ try:
         pyautogui.click(toa_do_menh_gia, duration=0.15)
         time.sleep(0.5) 
 
+    def place_bet_chip(amount):
+        warning = bet_coord_warning(amount)
+        if warning:
+            print(warning)
+        coord = select_bet_coord(amount)
+        thao_tac_chon_phinh(coord)
+
     def vao_lenh_cuoc(cua_cuoc, muc_tien):
         thoi_gian_cho = random.uniform(0.5, 1.5)
         print(f"🕵️ Giả lập người thật: Chờ {thoi_gian_cho:.2f}s...")
@@ -97,13 +412,13 @@ try:
             thao_tac_chon_phinh(TOA_DO_PHINH_1K)
             so_lan_nhap = 1
         elif muc_tien == 5000:
-            thao_tac_chon_phinh(TOA_DO_PHINH_5K)
+            place_bet_chip(5000)
             so_lan_nhap = 1
         elif muc_tien == 10000:
-            thao_tac_chon_phinh(TOA_DO_PHINH_5K)
+            place_bet_chip(10000)
             so_lan_nhap = 2  
         elif muc_tien == 15000:
-            thao_tac_chon_phinh(TOA_DO_PHINH_5K)
+            place_bet_chip(15000)
             so_lan_nhap = 3  
         
         toa_do_click = VI_TRI_TAI if cua_cuoc == "T" else VI_TRI_XIU
@@ -155,8 +470,21 @@ try:
     print("🤖 BOT ĐANG CHẠY - BẢO TOÀN VỐN & NGẮT CẦU CHÌ ACTIVE")
     print("====================================================")
 
+    if telegram_enabled():
+        telegram_thread = threading.Thread(target=telegram_poll_loop, daemon=True)
+        telegram_thread.start()
+        print("Telegram control enabled.")
+    else:
+        print("Telegram control disabled. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to enable.")
+
+    print(f"Default bet amount: {current_bet_amount():,} VND")
+
     while True:
         try:
+            if BOT_STOP_REQUESTED:
+                print("\n⏹️ Bot da duoc dung an toan.")
+                break
+
             if keyboard.is_pressed("esc"): 
                 print("\n⏸️ ĐÃ THOÁT TOOL THEO YÊU CẦU!")
                 break
@@ -176,14 +504,18 @@ try:
                 print("\n🔔 Đã hiện CƯỢC NGAY! Đang đợi 0.5s để game load lịch sử...")
                 time.sleep(0.5) 
                 
-                screenshot = pyautogui.screenshot(region=VUNG_QUET_CHU)
-                van_ban = "".join(reader.readtext(np.array(screenshot), detail=0)).lower().strip()
+                van_ban = read_ocr_text(VUNG_QUET_CHU)
 
                 if not van_ban:
                     print("⚠️ Quét lần 1 không thấy chữ, thử quét lại lần 2...")
                     time.sleep(0.5)
-                    screenshot = pyautogui.screenshot(region=VUNG_QUET_CHU)
-                    van_ban = "".join(reader.readtext(np.array(screenshot), detail=0)).lower().strip()
+                    van_ban = read_ocr_text(VUNG_QUET_CHU)
+                    if van_ban:
+                        record_ocr_success()
+                    else:
+                        record_ocr_error("result text empty after retry")
+                else:
+                    record_ocr_success()
 
                 ket_qua_moi = None
                 if not van_ban: 
@@ -255,6 +587,7 @@ try:
                         lich_su_thang_thua.pop(0)
 
                     print(f"💰 Ví tài khoản hiện tại: {TAI_KHOAN_HIEN_TAI:,} VND")
+                    alert_target_or_stop_loss()
 
                     lich_su_game.append(ket_qua_moi)
                     if len(lich_su_game) > 10: lich_su_game.pop(0)
@@ -293,6 +626,13 @@ try:
                     print(f"🔮 Phân tích nhịp: [{loai_cau_hien_tai}] -> Đặt: [{muc_tieu}] - Lệnh: {muc_cuoc_cho_van_nay:,} VND")
 
                     # LƯU TRẠNG THÁI VÀ VÀO LỆNH
+                    if BOT_STOP_REQUESTED:
+                        da_xu_ly_phien_nay = True
+                        break
+                    if BOT_PAUSED:
+                        da_xu_ly_phien_nay = True
+                        print("Bot dang tam dung, khong dat lenh moi.")
+                        continue
                     tien_cuoc_van_truoc = vao_lenh_cuoc(muc_tieu, muc_cuoc_cho_van_nay)
                     muc_tieu_van_truoc = muc_tieu
                     loai_cau_hien_truoc_do = loai_cau_hien_tai
